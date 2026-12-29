@@ -1,0 +1,1410 @@
+# Markdown to HTML, also for texts that strangers write, like comments.
+#
+# ```terium
+# #| import markdown
+# markdown.to_html("# Tea\n\nIt is **hot**.").value  # => "<h1>Tea</h1>\n<p>It is <strong>hot</strong>.</p>\n"
+# ```
+#
+# It follows [CommonMark](https://spec.commonmark.org/0.31.2/), as GitHub and most others do, with tables, task lists
+# and ~~strikethrough~~. The result has the type `Html`, so a template takes it as it is: `html"<article>#{page}</article>"`.
+#
+# By default, the result is safe for texts of anybody: HTML in the text is shown and not executed, and links only
+# lead to web pages, email addresses and phone numbers. Images do load from other servers, which then see who
+# reads the page.
+
+import assets
+import html
+import lists
+import maps
+import math
+import options
+import regex
+import strings
+import urls
+
+## What `to_html` and `parse` do.
+pub struct Options do
+  ## Passes HTML in the text through, and links to any address. **Only for texts that you trust**, as it can contain scripts.
+  trusted: Bool = false
+  ## Makes links of plain addresses like `https://example.com`.
+  links: Bool = false
+  ## The `rel` attribute of links. For texts of strangers, `nofollow ugc` makes them useless for spam.
+  rel: String = ""
+end
+
+## A part of a text that stands on its own.
+pub type Block =
+  | Paragraph(content: List[Inline])
+  | Heading(level: Int, content: List[Inline])
+  | Quote(blocks: List[Block])
+  ## `from` is the first number of an ordered list. With `is_tight`, there are no empty lines between the items.
+  | Listing(from: Option[Int], is_tight: Bool, items: List[Item])
+  ## `language` is the first word behind the fence.
+  | Code(text: String, language: String)
+  | Table(columns: List[Align], head: List[List[Inline]], rows: List[List[List[Inline]]])
+  | Rule
+  | Markup(html: String)
+
+## A list item. `is_done` is for tasks, like `- [x] buy milk`.
+pub struct Item do
+  is_done: Option[Bool] = None
+  blocks: List[Block]
+end
+
+pub type Align = Start | Left | Center | Right
+
+## A part of a line.
+pub type Inline =
+  | Plain(text: String)
+  | Emphasis(content: List[Inline])
+  | Strong(content: List[Inline])
+  | Deleted(content: List[Inline])
+  | Snippet(code: String)
+  | Link(content: List[Inline], url: String, title: String)
+  | Image(content: List[Inline], url: String, title: String)
+  | Tag(html: String)
+  | Break(is_hard: Bool)
+
+## Converts Markdown to HTML that is safe for texts of anybody.
+pub fn to_html(text: String) Html, do: to_html(text, Options())
+
+## Converts Markdown to HTML with other options: `markdown.to_html(comment, markdown.Options(links: true, rel: "nofollow ugc"))`.
+pub fn to_html(text: String, how: Options) Html, do: render(parse(text, how), how)
+
+## Returns the parts of a text, for a program that wants to look at them or change them. `render` makes HTML of the result.
+pub fn parse(text: String) List[Block], do: parse(text, Options())
+
+pub fn parse(text: String, how: Options) List[Block] do
+  # The start of the first line can have a byte order mark, and NUL is nowhere allowed.
+  clean = strings.trim_prefix(text, "\u{feff}") |> strings.replace("\r\n", "\n") |> strings.replace("\r", "\n") |> strings.replace("\0", "\u{fffd}")
+  lines = strings.split(strings.trim_suffix(clean, "\n"), "\n")
+  first = Reading(stack: [Node(kind: Root, from: 1)], refs: {}, number: 0)
+  done = lists.reduce(lines, first, read_line)
+  done = close_to(done, 1, done.number)
+  root = done.stack[0]
+  # A long address that is used thousands of times would make a huge page of a short text.
+  uses = math.max(1, strings.count(clean, "["))
+  refs = maps.filter(done.refs, (_, t) -> (strings.length(t.url) + strings.length(t.title)) * uses <= 10_000_000)
+  lists.flat_map(root.children, node -> block(node, refs, how))
+end
+
+## Returns only the text, without any formatting, for a preview or a search. Blocks are separated by a line break.
+pub fn to_text(text: String) String, do: lists.map(parse(text), text_of_block) |> lists.filter(t -> t != "") |> lists.join("\n")
+
+fn text_of_block(block: Block) String do
+  match block do
+    Paragraph(content) -> text_of(content)
+    Heading(_, content) -> text_of(content)
+    Quote(blocks) -> lists.map(blocks, text_of_block) |> lists.join("\n")
+    Listing(_, _, items) -> lists.flat_map(items, i -> lists.map(i.blocks, text_of_block)) |> lists.join("\n")
+    Code(text, _) -> strings.trim_end(text)
+    Table(_, head, rows) -> lists.map([head] + rows, row -> lists.map(row, text_of) |> lists.join(" ")) |> lists.join("\n")
+    Rule -> ""
+    Markup(_) -> ""
+  end
+end
+
+## Returns the text of some inline parts, for example of a heading.
+pub fn text_of(content: List[Inline]) String do
+  lists.map(content, one -> match one do
+    Plain(text) -> text
+    Emphasis(content) -> text_of(content)
+    Strong(content) -> text_of(content)
+    Deleted(content) -> text_of(content)
+    Link(content, _, _) -> text_of(content)
+    Image(content, _, _) -> text_of(content)
+    Snippet(code) -> code
+    Tag(_) -> ""
+    Break(_) -> " "
+  end) |> lists.join("")
+end
+
+# ---- blocks
+#
+# As the specification describes it: every line first goes through the blocks that are open, from the outside to the
+# inside, then can begin new ones, and what is left is text.
+
+type Kind =
+  | Root
+  | Quoted
+  | Items(mark: Mark)
+  | One(mark: Mark)
+  | Text
+  | Title(level: Int)
+  | Fence(char: String, length: Int, indent: Int, info: String)
+  | Indented
+  | Raw(ends: String)
+  | Grid(columns: List[Align])
+  | Line
+
+struct Mark do
+  char: String
+  from: Option[Int]
+  # How far the content of the item is indented.
+  width: Int
+end
+
+struct Node do
+  kind: Kind
+  text: List[String] = []
+  children: List[Node] = []
+  from: Int
+  to: Int = 0
+end
+
+struct Target do
+  url: String
+  title: String
+end
+
+struct Reading do
+  # From the root to the innermost block that is open.
+  stack: List[Node]
+  refs: Map[String, Target]
+  number: Int
+end
+
+# Where we are in a line. A tab can be used up in parts.
+struct Cursor do
+  chars: List[String]
+  at: Int = 0
+  column: Int = 0
+  is_in_tab: Bool = false
+  # The first character that is no space.
+  word: Int = 0
+  indent: Int = 0
+  is_blank: Bool = false
+end
+
+# Nobody nests deeper, and it keeps malicious texts cheap.
+DEEPEST = 100
+
+fn char_at(chars: List[String], at: Int) String, do: options.unwrap_or(lists.get(chars, at), "")
+
+fn is_gap(char: String) Bool, do: char == " " or char == "\t"
+
+fn look(c: Cursor) Cursor, do: look_from(c, c.at, c.column)
+
+fn look_from(c: Cursor, at: Int, column: Int) Cursor do
+  match char_at(c.chars, at) do
+    " " -> look_from(c, at + 1, column + 1)
+    "\t" -> look_from(c, at + 1, column + 4 - column % 4)
+    char -> c with (word: at, indent: column - c.column, is_blank: char == "")
+  end
+end
+
+# Goes on by some columns.
+fn skip(c: Cursor, count: Int) Cursor do
+  char = char_at(c.chars, c.at)
+  if count <= 0 or char == "" do
+    c
+  elsif char == "\t" do
+    wide = 4 - c.column % 4
+    if wide > count do
+      c with (column: c.column + count, is_in_tab: true)
+    else
+      skip(c with (column: c.column + wide, at: c.at + 1, is_in_tab: false), count - wide)
+    end
+  else
+    skip(c with (column: c.column + 1, at: c.at + 1, is_in_tab: false), count - 1)
+  end
+end
+
+fn to_word(c: Cursor) Cursor, do: look(c with (at: c.word, column: c.column + c.indent, is_in_tab: false))
+
+fn past(c: Cursor, count: Int) Cursor, do: c with (at: c.at + count, column: c.column + count, is_in_tab: false)
+
+fn rest(c: Cursor) String do
+  # The part of a tab that is left are spaces.
+  if c.is_in_tab do
+    strings.repeat(" ", 4 - c.column % 4) + lists.join(lists.drop(c.chars, c.at + 1), "")
+  else
+    lists.join(lists.drop(c.chars, c.at), "")
+  end
+end
+
+fn from_word(c: Cursor) String, do: lists.join(lists.drop(c.chars, c.word), "")
+
+fn tip(r: Reading) Node, do: r.stack[lists.length(r.stack) - 1]
+
+type Step = Goes(cursor: Cursor) | Ends | Eaten
+
+fn read_line(r: Reading, text: String) Reading do
+  r = r with (number: r.number + 1)
+  through(r, look(Cursor(chars: strings.chars(text))), 1)
+end
+
+# Goes through the open blocks. `depth` is how many of them the line belongs to so far.
+fn through(r: Reading, c: Cursor, depth: Int) Reading do
+  match lists.get(r.stack, depth) do
+    None -> begin(r, c, depth)
+    Some(node) -> match goes_on(node, c, depth + 1 == lists.length(r.stack)) do
+      Goes(c) -> through(r, c, depth + 1)
+      Ends -> begin(r, c, depth)
+      Eaten -> close_to(r, depth, r.number)
+    end
+  end
+end
+
+fn goes_on(node: Node, c: Cursor, is_tip: Bool) Step do
+  match node.kind do
+    Root -> Goes(c)
+    Items(_) -> Goes(c)
+    Quoted -> if c.indent <= 3 and char_at(c.chars, c.word) == ">" do Goes(after_quote(c)) else Ends end
+    One(mark) -> do
+      if c.is_blank do
+        # An item can begin with one empty line, but not with two.
+        if is_tip and node.children == [] do Ends else Goes(to_word(c)) end
+      elsif c.indent >= mark.width do
+        Goes(look(skip(c, mark.width)))
+      else
+        Ends
+      end
+    end
+    Text -> if c.is_blank do Ends else Goes(c) end
+    Grid(_) -> if c.is_blank do Ends else Goes(c) end
+    Fence(char, length, indent, _) -> do
+      count = run_length(c.chars, c.word, char)
+      if c.indent <= 3 and count >= length and only_gaps(c.chars, c.word + count) do Eaten else Goes(skip_gaps(c, indent)) end
+    end
+    Indented -> if c.indent >= 4 do Goes(skip(c, 4)) elsif c.is_blank do Goes(to_word(c)) else Ends end
+    Raw(ends) -> if ends == "" and c.is_blank do Ends else Goes(c) end
+    Title(_) -> Ends
+    Line -> Ends
+  end
+end
+
+fn after_quote(c: Cursor) Cursor do
+  c = past(to_word(c), 1)
+  look(if is_gap(char_at(c.chars, c.at)) do skip(c, 1) else c end)
+end
+
+fn skip_gaps(c: Cursor, count: Int) Cursor, do: if count > 0 and is_gap(char_at(c.chars, c.at)) do skip_gaps(skip(c, 1), count - 1) else c end
+
+fn run_length(chars: List[String], at: Int, char: String) Int, do: run_from(chars, at, char, 0)
+fn run_from(chars: List[String], at: Int, char: String, count: Int) Int, do: if char_at(chars, at + count) == char do run_from(chars, at, char, count + 1) else count end
+
+fn only_gaps(chars: List[String], at: Int) Bool do
+  match char_at(chars, at) do
+    "" -> true
+    char -> is_gap(char) and only_gaps(chars, at + 1)
+  end
+end
+
+fn takes_lines(kind: Kind) Bool do
+  match kind do
+    Fence(_, _, _, _) -> true
+    Indented -> true
+    Raw(_) -> true
+    _ -> false
+  end
+end
+
+# The line belongs to the first `depth` blocks. Now it can begin others.
+fn begin(r: Reading, c: Cursor, depth: Int) Reading do
+  inner = r.stack[depth - 1]
+  if takes_lines(inner.kind) do return add_line(close_to(r, depth, r.number - 1), c) end
+  c = look(c)
+  is_whole = depth == lists.length(r.stack)
+  is_in_text = tip(r).kind == Text
+  if c.indent >= 4 do
+    # Code cannot interrupt a paragraph.
+    if is_in_text or c.is_blank do return write(r, c, depth) end
+    return add_line(open(close_to(r, depth, r.number - 1), Indented), skip(c, 4))
+  end
+  char = char_at(c.chars, c.word)
+  is_paragraph = inner.kind == Text
+  new = match char do
+    ">" when depth < DEEPEST -> Some((open(close_to(r, depth, r.number - 1), Quoted), after_quote(c)))
+    "#" -> title(r, c, depth)
+    "`" -> fence(r, c, depth, char)
+    "~" -> fence(r, c, depth, char)
+    "<" -> raw(r, c, depth, is_paragraph or not is_whole and is_in_text)
+    _ -> None
+  end
+  match new do
+    Some((r, c)) -> do
+      match char do
+        ">" -> begin(r, c, lists.length(r.stack))
+        "<" -> add_line(r, c)
+        _ -> r
+      end
+    end
+    None -> begin_others(r, c, depth, inner, char)
+  end
+end
+
+fn begin_others(r: Reading, c: Cursor, depth: Int, inner: Node, char: String) Reading do
+  is_paragraph = inner.kind == Text
+  if is_paragraph and (char == "=" or char == "-") do
+    count = run_length(c.chars, c.word, char)
+    if only_gaps(c.chars, c.word + count) do
+      made = underline(r, depth, if char == "=" do 1 else 2 end)
+      if made != None do return options.unwrap_or(made, r) end
+    end
+  end
+  if is_paragraph and lists.contains(["|", ":", "-"], char) do
+    made = grid(r, c, depth, inner)
+    if made != None do return options.unwrap_or(made, r) end
+  end
+  if lists.contains(["*", "-", "_"], char) and is_rule(c.chars, c.word, char, 0) do
+    r = close_to(r, depth, r.number - 1)
+    return close_tip(open(r, Line), r.number)
+  end
+  match if depth < DEEPEST do marker(c, char, is_paragraph) else None end do
+    None -> write(r, c, depth)
+    Some((mark, c)) -> do
+      r = close_to(r, depth, r.number - 1)
+      is_same = match tip(r).kind do
+        Items(old) -> old.char == mark.char and options.is_some(old.from) == options.is_some(mark.from)
+        _ -> false
+      end
+      r = if is_same do r else open(r, Items(mark)) end
+      r = push(r, One(mark))
+      begin(r, c, lists.length(r.stack))
+    end
+  end
+end
+
+# A line that begins nothing: text.
+fn write(r: Reading, c: Cursor, depth: Int) Reading do
+  is_whole = depth == lists.length(r.stack)
+  # A paragraph goes on without the marks of the blocks around it.
+  if not is_whole and not c.is_blank and tip(r).kind == Text do return add_line(r, to_word(c)) end
+  r = close_to(r, depth, r.number - 1)
+  if c.is_blank do return r end
+  match tip(r).kind do
+    Text -> add_line(r, to_word(c))
+    Grid(_) -> add_line(r, to_word(c))
+    _ -> add_line(open(r, Text), to_word(c))
+  end
+end
+
+fn add_line(r: Reading, c: Cursor) Reading do
+  text = rest(c)
+  node = tip(r)
+  r = change_tip(r, node with (text: lists.append(node.text, text)))
+  match node.kind do
+    Raw(ends) when ends != "" and lists.any(strings.split(ends, "|"), e -> strings.contains(strings.lower(text), e)) -> close_tip(r, r.number)
+    _ -> r
+  end
+end
+
+fn change_tip(r: Reading, node: Node) Reading, do: r with (stack: lists.put(r.stack, lists.length(r.stack) - 1, node))
+
+fn push(r: Reading, kind: Kind) Reading, do: r with (stack: lists.append(r.stack, Node(kind:, from: r.number)))
+
+# Begins a block. A list only has items, so everything else ends it.
+fn open(r: Reading, kind: Kind) Reading do
+  match tip(r).kind do
+    Root -> push(r, kind)
+    Quoted -> push(r, kind)
+    One(_) -> push(r, kind)
+    _ -> open(close_tip(r, r.number - 1), kind)
+  end
+end
+
+fn close_to(r: Reading, depth: Int, line: Int) Reading, do: if lists.length(r.stack) > depth do close_to(close_tip(r, line), depth, line) else r end
+
+fn close_tip(r: Reading, line: Int) Reading do
+  count = lists.length(r.stack)
+  node = r.stack[count - 1]
+  around = r.stack[count - 2]
+  stack = lists.take(r.stack, count - 2)
+  kept, refs = match node.kind do
+    Text -> references(node, r.refs)
+    Indented -> do
+      text = without_blank_end(node.text)
+      (Some(node with (text:, to: node.from + lists.length(text) - 1)), r.refs)
+    end
+    # These end where the last part of them does.
+    Items(_) -> (Some(node with (to: match lists.last(node.children) do
+      Some(last) -> last.to
+      None -> node.from
+    end)), r.refs)
+    One(_) -> (Some(node with (to: match lists.last(node.children) do
+      Some(last) -> last.to
+      None -> node.from
+    end)), r.refs)
+    _ -> (Some(node with (to: line)), r.refs)
+  end
+  around = match kept do
+    Some(node) -> around with (children: lists.append(around.children, if node.kind == Text do node with (to: line) else node end))
+    None -> around
+  end
+  r with (stack: lists.append(stack, around), refs:)
+end
+
+fn without_blank_end(lines: List[String]) List[String] do
+  match lists.last(lines) do
+    Some(line) when strings.trim(line) == "" -> without_blank_end(lists.take(lines, lists.length(lines) - 1))
+    _ -> lines
+  end
+end
+
+# ---- what begins a block
+
+fn title(r: Reading, c: Cursor, depth: Int) Option[(Reading, Cursor)] do
+  level = run_length(c.chars, c.word, "#")
+  behind = char_at(c.chars, c.word + level)
+  if level > 6 or not (behind == "" or is_gap(behind)) do return None end
+  text = strings.trim(lists.join(lists.drop(c.chars, c.word + level), "")) |> regex.replace(r"(^|[ \t]+)#+$", "")
+  r = open(close_to(r, depth, r.number - 1), Title(level:))
+  r = change_tip(r, tip(r) with (text: [text]))
+  Some((close_tip(r, r.number), c))
+end
+
+# The line below a paragraph that makes a heading of it. If the paragraph only had definitions of links, it is text.
+fn underline(r: Reading, depth: Int, level: Int) Option[Reading] do
+  r = close_to(r, depth, r.number - 1)
+  node = tip(r)
+  match references(node, r.refs) do
+    (None, _) -> None
+    (Some(node), refs) -> do
+      r = change_tip(r, node with (kind: Title(level:))) with (refs:)
+      Some(close_tip(r, r.number))
+    end
+  end
+end
+
+fn fence(r: Reading, c: Cursor, depth: Int, char: String) Option[(Reading, Cursor)] do
+  length = run_length(c.chars, c.word, char)
+  info = strings.trim(lists.join(lists.drop(c.chars, c.word + length), ""))
+  if length < 3 or char == "`" and strings.contains(info, "`") do return None end
+  Some((open(close_to(r, depth, r.number - 1), Fence(char:, length:, indent: c.indent, info: unescaped(info))), c))
+end
+
+BLOCK_TAGS = r"^</?(address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[123456]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(\s|/?>|$)"
+
+# HTML until an empty line, or until what `Raw` says.
+fn raw(r: Reading, c: Cursor, depth: Int, is_in_text: Bool) Option[(Reading, Cursor)] do
+  text = from_word(c)
+  low = strings.lower(text)
+  ends = if regex.contains(low, r"^<(script|pre|textarea|style)(\s|>|$)") do
+    Some("</script>|</pre>|</textarea>|</style>")
+  elsif strings.starts_with(low, "<!--") do
+    Some("-->")
+  elsif strings.starts_with(low, "<?") do
+    Some("?>")
+  elsif strings.starts_with(low, "<![cdata[") do
+    Some("]]>")
+  elsif regex.contains(low, "^<![a-z]") do
+    Some(">")
+  elsif regex.contains(low, BLOCK_TAGS) do
+    Some("")
+  elsif not is_in_text do
+    chars = lists.drop(c.chars, c.word)
+    match tag_end(chars, 0) do
+      Some(at) when only_gaps(chars, at) and not strings.starts_with(low, "<!") -> Some("")
+      _ -> None
+    end
+  else
+    None
+  end
+  options.map(ends, ends -> (open(close_to(r, depth, r.number - 1), Raw(ends:)), c))
+end
+
+fn is_rule(chars: List[String], at: Int, char: String, count: Int) Bool do
+  one = char_at(chars, at)
+  if one == "" do
+    count >= 3
+  elsif one == char do
+    is_rule(chars, at + 1, char, count + 1)
+  else
+    is_gap(one) and is_rule(chars, at + 1, char, count)
+  end
+end
+
+# The mark of a list item, and the cursor behind it.
+fn marker(c: Cursor, char: String, is_in_text: Bool) Option[(Mark, Cursor)] do
+  kind, from, length = if lists.contains(["*", "-", "+"], char) do
+    (char, None, 1)
+  else
+    digits = digits_from(c.chars, c.word, 0)
+    end_char = char_at(c.chars, c.word + digits)
+    if digits == 0 or digits > 9 or end_char != "." and end_char != ")" do return None end
+    (end_char, strings.parse_int(lists.join(lists.slice(c.chars, c.word, c.word + digits), "")), digits + 1)
+  end
+  behind = char_at(c.chars, c.word + length)
+  if behind != "" and not is_gap(behind) do return None end
+  is_empty = only_gaps(c.chars, c.word + length)
+  # In a paragraph, a number at the start of a line is mostly just a number.
+  if is_in_text and (is_empty or from != None and from != Some(1)) do return None end
+  indent = c.indent
+  start = look(past(to_word(c), length))
+  if is_empty do
+    Some((Mark(char: kind, from:, width: indent + length + 1), look(if behind == "" do start else skip(start, 1) end)))
+  elsif start.indent >= 5 do
+    # The rest of the spaces belong to code.
+    Some((Mark(char: kind, from:, width: indent + length + 1), look(skip(start, 1))))
+  else
+    Some((Mark(char: kind, from:, width: indent + length + start.indent), look(skip(start, start.indent))))
+  end
+end
+
+fn digits_from(chars: List[String], at: Int, count: Int) Int, do: if is_digit(char_at(chars, at + count)) and count < 10 do digits_from(chars, at, count + 1) else count end
+
+fn is_digit(char: String) Bool, do: char >= "0" and char <= "9" and strings.length(char) == 1
+
+# ---- tables
+
+fn grid(r: Reading, c: Cursor, depth: Int, inner: Node) Option[Reading] do
+  line = from_word(c)
+  if not strings.contains(line, "|") or not regex.contains(line, r"^[|:\- \t]+$") do return None end
+  columns = lists.map(cells(line), align) |> options.all?
+  head = lists.last(inner.text)?
+  if lists.length(cells(head)) != lists.length(columns) do return None end
+  r = close_to(r, depth, r.number - 1)
+  # The lines before the head stay a paragraph.
+  before = lists.take(inner.text, lists.length(inner.text) - 1)
+  r = if before == [] do r with (stack: lists.take(r.stack, depth - 1)) else close_tip(change_tip(r, inner with (text: before)), r.number - 2) end
+  r = open(r, Grid(columns:))
+  Some(change_tip(r, tip(r) with (from: r.number - 1, text: [head])))
+end
+
+fn align(cell: String) Option[Align] do
+  if not regex.contains(cell, "^:?-+:?$") do return None end
+  Some(match (strings.starts_with(cell, ":"), strings.ends_with(cell, ":")) do
+    (true, true) -> Center
+    (true, false) -> Left
+    (false, true) -> Right
+    (false, false) -> Start
+  end)
+end
+
+# A `\|` belongs to the cell.
+fn cells(line: String) List[String] do
+  line = strings.trim(line) |> strings.trim_prefix("|")
+  parts = strings.replace(line, "\\|", "\u{0}") |> strings.split("|")
+  # The one at the end is only a border.
+  parts = if lists.length(parts) > 1 and strings.trim(parts[lists.length(parts) - 1]) == "" do lists.take(parts, lists.length(parts) - 1) else parts end
+  lists.map(parts, p -> strings.trim(strings.replace(p, "\u{0}", "|")))
+end
+
+# ---- definitions of links
+
+# Takes `[name]: url "title"` out of the start of a paragraph. Nothing may be left of it.
+fn references(node: Node, refs: Map[String, Target]) (Option[Node], Map[String, Target]) do
+  match lists.first(node.text) do
+    Some(line) when strings.starts_with(line, "[") -> do
+      chars = strings.chars(lists.join(node.text, "\n"))
+      at, refs = references_from(chars, 0, refs)
+      if at == 0 do
+        (Some(node), refs)
+      else
+        left = strings.trim(lists.join(lists.drop(chars, at), ""))
+        (if left == "" do None else Some(node with (text: strings.split(left, "\n"))) end, refs)
+      end
+    end
+    _ -> (Some(node), refs)
+  end
+end
+
+fn references_from(chars: List[String], at: Int, refs: Map[String, Target]) (Int, Map[String, Target]) do
+  match definition(chars, at) do
+    None -> (at, refs)
+    # The first one counts.
+    Some((name, target, behind)) -> references_from(chars, behind, if maps.has_key(refs, name) do refs else maps.put(refs, name, target) end)
+  end
+end
+
+fn definition(chars: List[String], at: Int) Option[(String, Target, Int)] do
+  label_end = label(chars, at)?
+  name = folded(lists.join(lists.slice(chars, at + 1, label_end - 1), ""))
+  if name == "" or char_at(chars, label_end) != ":" do return None end
+  url, url_end = destination(chars, past_space(chars, label_end + 1))?
+  if url_end == past_space(chars, label_end + 1) do return None end
+  title_start = past_space(chars, url_end)
+  with_title = if title_start > url_end do
+    options.then(quoted_title(chars, title_start), found -> options.map(line_end(chars, found[1]), behind -> (found[0], behind)))
+  else
+    None
+  end
+  title, behind = match with_title do
+    Some(found) -> found
+    # What is on the next line can be no title at all.
+    None -> ("", line_end(chars, url_end)?)
+  end
+  Some((name, Target(url:, title:), behind))
+end
+
+# Behind the line break, if there is nothing else on this line.
+fn line_end(chars: List[String], at: Int) Option[Int] do
+  match char_at(chars, at) do
+    "" -> Some(at)
+    "\n" -> Some(at + 1)
+    char -> if is_gap(char) do line_end(chars, at + 1) else None end
+  end
+end
+
+fn past_space(chars: List[String], at: Int) Int do
+  char = char_at(chars, at)
+  if char == " " or char == "\t" or char == "\n" do past_space(chars, at + 1) else at end
+end
+
+# Behind the `]` of a label that begins here.
+fn label(chars: List[String], at: Int) Option[Int], do: if char_at(chars, at) == "[" do label_from(chars, at + 1, at + 1001) else None end
+
+fn label_from(chars: List[String], at: Int, most: Int) Option[Int] do
+  match char_at(chars, at) do
+    "" -> None
+    "[" -> None
+    "]" -> Some(at + 1)
+    "\\" when is_ascii_mark(char_at(chars, at + 1)) -> label_from(chars, at + 2, most)
+    _ -> if at >= most do None else label_from(chars, at + 1, most) end
+  end
+end
+
+# Two labels are the same if only the case and the spaces differ.
+fn folded(name: String) String, do: strings.upper(strings.lower(lists.join(strings.words(name), " ")))
+
+# The address of a link, and where it ends.
+fn destination(chars: List[String], at: Int) Option[(String, Int)] do
+  if char_at(chars, at) == "<" do
+    behind = angle_end(chars, at + 1)?
+    Some((unescaped(lists.join(lists.slice(chars, at + 1, behind - 1), "")), behind))
+  else
+    behind = bare_end(chars, at, 0)?
+    Some((unescaped(lists.join(lists.slice(chars, at, behind), "")), behind))
+  end
+end
+
+fn angle_end(chars: List[String], at: Int) Option[Int] do
+  match char_at(chars, at) do
+    "" -> None
+    "\n" -> None
+    "<" -> None
+    ">" -> Some(at + 1)
+    "\\" when is_ascii_mark(char_at(chars, at + 1)) -> angle_end(chars, at + 2)
+    _ -> angle_end(chars, at + 1)
+  end
+end
+
+fn bare_end(chars: List[String], at: Int, depth: Int) Option[Int] do
+  match char_at(chars, at) do
+    "\\" when is_ascii_mark(char_at(chars, at + 1)) -> bare_end(chars, at + 2, depth)
+    # So many are only there to make this slow.
+    "(" -> if depth == 32 do None else bare_end(chars, at + 1, depth + 1) end
+    ")" when depth > 0 -> bare_end(chars, at + 1, depth - 1)
+    ")" -> Some(at)
+    char -> if char <= " " or char == "\u{7f}" do
+      if depth == 0 do Some(at) else None end
+    else
+      bare_end(chars, at + 1, depth)
+    end
+  end
+end
+
+fn quoted_title(chars: List[String], at: Int) Option[(String, Int)] do
+  end_char = match char_at(chars, at) do
+    "\"" -> "\""
+    "'" -> "'"
+    "(" -> ")"
+    _ -> return None
+  end
+  behind = title_end(chars, at + 1, end_char)?
+  Some((unescaped(lists.join(lists.slice(chars, at + 1, behind - 1), "")), behind))
+end
+
+fn title_end(chars: List[String], at: Int, end_char: String) Option[Int] do
+  char = char_at(chars, at)
+  if char == "" or char == "(" and end_char == ")" do
+    None
+  elsif char == end_char do
+    Some(at + 1)
+  elsif char == "\\" and is_ascii_mark(char_at(chars, at + 1)) do
+    title_end(chars, at + 2, end_char)
+  else
+    title_end(chars, at + 1, end_char)
+  end
+end
+
+# ---- characters
+
+MARKS = maps.from(lists.map(strings.chars("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"), c -> (c, true)))
+
+fn is_ascii_mark(char: String) Bool, do: maps.has_key(MARKS, char)
+
+fn is_plain(char: String) Bool, do: char >= "a" and char <= "z" or char >= "A" and char <= "Z" or char >= "0" and char <= "9"
+
+fn is_space(char: String) Bool do
+  if char == "" or char == " " or char == "\n" or char == "\t" do true elsif is_plain(char) or char < "\u{80}" do false else strings.trim(char) == "" end
+end
+
+# Punctuation and symbols, of every language.
+fn is_mark(char: String) Bool do
+  if is_plain(char) do false elsif char < "\u{80}" do is_ascii_mark(char) else not regex.contains(char, r"[\p{L}\p{N}\s]") end
+end
+
+ENTITIES = assets.text("data/entities.txt")
+
+# The text of `&copy;` or `&#169;` that begins here, and where it ends.
+fn entity(chars: List[String], at: Int) Option[(String, Int)] do
+  behind = semicolon(chars, at + 1, at + 34)?
+  name = lists.join(lists.slice(chars, at + 1, behind - 1), "")
+  number = if regex.contains(name, "^#[0-9]{1,7}$") do
+    strings.parse_int(strings.trim_prefix(name, "#"))
+  elsif regex.contains(name, "^#[xX][0-9a-fA-F]{1,6}$") do
+    strings.parse_int(strings.slice(name, 2, strings.length(name)), 16)
+  else
+    None
+  end
+  match number do
+    Some(0) -> Some(("\u{fffd}", behind))
+    Some(n) -> Some((options.unwrap_or(strings.from_code_points([n]), "\u{fffd}"), behind))
+    None -> do
+      if not regex.contains(name, "^[A-Za-z][A-Za-z0-9]*$") do return None end
+      _, found = strings.split_once(ENTITIES, "\n#{name}=")?
+      line, _ = strings.split_once(found, "\n")?
+      text = strings.split(line, ",") |> lists.filter_map(strings.parse_int) |> strings.from_code_points
+      Some((text?, behind))
+    end
+  end
+end
+
+fn semicolon(chars: List[String], at: Int, most: Int) Option[Int] do
+  char = char_at(chars, at)
+  if char == ";" do Some(at + 1) elsif at < most and (is_plain(char) or char == "#") do semicolon(chars, at + 1, most) else None end
+end
+
+# Without the backslashes, and with the characters that entities stand for.
+fn unescaped(text: String) String do
+  if strings.contains(text, "\\") or strings.contains(text, "&") do unescaped_from(strings.chars(text), 0, []) else text end
+end
+
+fn unescaped_from(chars: List[String], at: Int, done: List[String]) String do
+  char = char_at(chars, at)
+  if char == "" do
+    lists.join(done, "")
+  elsif char == "\\" and is_ascii_mark(char_at(chars, at + 1)) do
+    unescaped_from(chars, at + 2, lists.append(done, char_at(chars, at + 1)))
+  else
+    match if char == "&" do entity(chars, at) else None end do
+      Some((text, behind)) -> unescaped_from(chars, behind, lists.append(done, text))
+      None -> unescaped_from(chars, at + 1, lists.append(done, char))
+    end
+  end
+end
+
+# ---- from lines to parts
+
+fn block(node: Node, refs: Map[String, Target], how: Options) List[Block] do
+  line = text -> inline(text, refs, how)
+  inside = () -> lists.flat_map(node.children, n -> block(n, refs, how))
+  match node.kind do
+    Text -> [Paragraph(content: line(lists.join(node.text, "\n")))]
+    Title(level) -> [Heading(level:, content: line(lists.join(node.text, "\n")))]
+    Quoted -> [Quote(blocks: inside())]
+    Items(mark) -> [Listing(from: mark.from, is_tight: is_tight(node), items: lists.map(node.children, n -> item(n, refs, how)))]
+    Fence(_, _, _, info) -> [Code(text: joined(node.text), language: options.unwrap_or(lists.first(strings.words(info)), ""))]
+    Indented -> [Code(text: joined(node.text), language: "")]
+    Raw(_) -> [Markup(html: lists.join(node.text, "\n"))]
+    Line -> [Rule]
+    Grid(columns) -> do
+      # Every row has as many cells as the head.
+      rows = lists.map(node.text, text -> do
+        found = lists.take(cells(text), lists.length(columns))
+        # Not in very wide tables, as a short text would become a huge page.
+        missing = if lists.length(columns) > 50 do 0 else lists.length(columns) - lists.length(found) end
+        lists.map(found + lists.repeat("", missing), line)
+      end)
+      [Table(columns:, head: rows[0], rows: lists.drop(rows, 1))]
+    end
+    Root -> inside()
+    One(_) -> inside()
+  end
+end
+
+fn joined(lines: List[String]) String, do: if lines == [] do "" else lists.join(lines, "\n") + "\n" end
+
+# No empty line between the items, or between the parts of one.
+fn is_tight(node: Node) Bool, do: no_gaps(node.children) and lists.all(node.children, i -> no_gaps(i.children))
+fn no_gaps(all: List[Node]) Bool, do: lists.all(lists.zip(all, lists.drop(all, 1)), pair -> pair[0].to + 1 >= pair[1].from)
+
+fn item(node: Node, refs: Map[String, Target], how: Options) Item do
+  match lists.first(node.children) do
+    Some(first) when first.kind == Text -> do
+      line = options.unwrap_or(lists.first(first.text), "")
+      match regex.find(line, r"^\[([ xX])\][ \t]+") do
+        Some(found) when strings.length(found.text) < strings.length(line) or lists.length(first.text) > 1 -> do
+          text = lists.put(first.text, 0, strings.slice(line, strings.length(found.text), strings.length(line)))
+          children = lists.put(node.children, 0, first with (text:))
+          Item(is_done: Some(not strings.starts_with(line, "[ ]")), blocks: lists.flat_map(children, n -> block(n, refs, how)))
+        end
+        _ -> Item(blocks: lists.flat_map(node.children, n -> block(n, refs, how)))
+      end
+    end
+    _ -> Item(blocks: lists.flat_map(node.children, n -> block(n, refs, how)))
+  end
+end
+
+# ---- inline parts
+
+# A part, or a run of `*`, `_` or `~` that may still begin or end something.
+struct Piece do
+  part: Inline
+  char: String = ""
+  count: Int = 0
+  whole: Int = 0
+  opens: Bool = false
+  closes: Bool = false
+end
+
+struct Bracket do
+  # Where its piece and its text begin.
+  piece: Int
+  at: Int
+  is_image: Bool
+  number: Int
+end
+
+# What is known about the whole text, so nothing is searched for in vain again and again.
+struct Known do
+  chars: List[String]
+  refs: Map[String, Target]
+  how: Options
+  # For each length, where the last run of backticks begins.
+  ticks: Map[Int, Int]
+  # Where these last end: `>`, `-->`, `?>` and `]]>`.
+  ends: Map[String, Int]
+end
+
+struct Brackets do
+  open: List[Bracket] = []
+  # How many there were so far.
+  count: Int = 0
+  # So many of the open ones are around a link already. There are no links in links.
+  used: Int = 0
+end
+
+fn inline(text: String, refs: Map[String, Target], how: Options) List[Inline] do
+  chars = strings.chars(strings.trim(text))
+  known = Known(chars:, refs:, how:, ticks: last_ticks(chars, 0, {}), ends: if strings.contains(text, "<") do last_ends(chars, 0, {}) else {} end)
+  emphasized(scan(known, 0, [], Brackets()), 0)
+end
+
+fn last_ticks(chars: List[String], at: Int, found: Map[Int, Int]) Map[Int, Int] do
+  match char_at(chars, at) do
+    "" -> found
+    "`" -> do
+      count = run_length(chars, at, "`")
+      last_ticks(chars, at + count, maps.put(found, count, at))
+    end
+    _ -> last_ticks(chars, at + 1, found)
+  end
+end
+
+fn last_ends(chars: List[String], at: Int, found: Map[String, Int]) Map[String, Int] do
+  match char_at(chars, at) do
+    "" -> found
+    ">" -> do
+      two = char_at(chars, at - 2) + char_at(chars, at - 1)
+      found = maps.put(found, ">", at)
+      last_ends(chars, at + 1, if two == "--" or two == "]]" do maps.put(found, two + ">", at) elsif strings.ends_with(two, "?") do maps.put(found, "?>", at) else found end)
+    end
+    _ -> last_ends(chars, at + 1, found)
+  end
+end
+
+fn plain(text: String) Piece, do: Piece(part: Plain(text:))
+
+fn scan(k: Known, at: Int, done: List[Piece], brackets: Brackets) List[Piece] do
+  chars = k.chars
+  char = char_at(chars, at)
+  match char do
+    "" -> done
+    "\\" -> do
+      behind = char_at(chars, at + 1)
+      if behind == "\n" do
+        scan(k, past_gaps(chars, at + 2), lists.append(done, Piece(part: Break(is_hard: true))), brackets)
+      elsif is_ascii_mark(behind) do
+        scan(k, at + 2, lists.append(done, plain(behind)), brackets)
+      else
+        scan(k, at + 1, lists.append(done, plain("\\")), brackets)
+      end
+    end
+    "`" -> do
+      count = run_length(chars, at, "`")
+      match closing_ticks(k, at + count, count) do
+        Some(found) -> scan(k, found + count, lists.append(done, Piece(part: Snippet(code: code_of(chars, at + count, found)))), brackets)
+        None -> scan(k, at + count, lists.append(done, plain(strings.repeat("`", count))), brackets)
+      end
+    end
+    "*" -> do
+      count = run_length(chars, at, char)
+      scan(k, at + count, lists.append(done, run(chars, at, char, count)), brackets)
+    end
+    "_" -> do
+      count = run_length(chars, at, char)
+      scan(k, at + count, lists.append(done, run(chars, at, char, count)), brackets)
+    end
+    "~" -> do
+      count = run_length(chars, at, char)
+      scan(k, at + count, lists.append(done, run(chars, at, char, count)), brackets)
+    end
+    "[" -> scan(k, at + 1, lists.append(done, plain("[")), opened(brackets, done, at + 1, false))
+    "!" when char_at(chars, at + 1) == "[" -> scan(k, at + 2, lists.append(done, plain("![")), opened(brackets, done, at + 2, true))
+    "]" -> bracket_end(k, at, done, brackets)
+    "<" -> match angle(k, at) do
+      Some((part, behind)) -> scan(k, behind, lists.append(done, Piece(part:)), brackets)
+      None -> scan(k, at + 1, lists.append(done, plain("<")), brackets)
+    end
+    "&" -> match entity(chars, at) do
+      Some((text, behind)) -> scan(k, behind, lists.append(done, plain(text)), brackets)
+      None -> scan(k, at + 1, lists.append(done, plain("&")), brackets)
+    end
+    "\n" -> scan(k, past_gaps(chars, at + 1), lists.append(done, Piece(part: Break(is_hard: char_at(chars, at - 1) == " " and char_at(chars, at - 2) == " "))), brackets)
+    "h" when k.how.links and is_address(chars, at) -> do
+      behind = address_end(chars, at)
+      url = lists.join(lists.slice(chars, at, behind), "")
+      scan(k, behind, lists.append(done, Piece(part: Link(content: [Plain(text: url)], url: encoded(url), title: ""))), brackets)
+    end
+    _ -> do
+      behind = text_end(k, at + 1)
+      text = lists.join(lists.slice(chars, at, behind), "")
+      # Spaces at the end of a line are not shown.
+      scan(k, behind, lists.append(done, plain(if char_at(chars, behind) == "\n" do strings.trim_end(text) else text end)), brackets)
+    end
+  end
+end
+
+SPECIAL = maps.from(lists.map(["", "\\", "`", "*", "_", "~", "[", "!", "]", "<", "&", "\n"], c -> (c, true)))
+
+fn text_end(k: Known, at: Int) Int do
+  char = char_at(k.chars, at)
+  if maps.has_key(SPECIAL, char) or k.how.links and char == "h" do at else text_end(k, at + 1) end
+end
+
+fn past_gaps(chars: List[String], at: Int) Int, do: if is_gap(char_at(chars, at)) do past_gaps(chars, at + 1) else at end
+
+fn closing_ticks(k: Known, at: Int, count: Int) Option[Int] do
+  if options.unwrap_or(maps.get(k.ticks, count), -1) < at do return None end
+  if char_at(k.chars, at) != "`" do return closing_ticks(k, at + 1, count) end
+  found = run_length(k.chars, at, "`")
+  if found == count do Some(at) else closing_ticks(k, at + found, count) end
+end
+
+fn code_of(chars: List[String], from: Int, to: Int) String do
+  text = lists.join(lists.slice(chars, from, to), "") |> strings.replace("\n", " ")
+  if strings.starts_with(text, " ") and strings.ends_with(text, " ") and strings.trim(text) != "" do
+    strings.slice(text, 1, strings.length(text) - 1)
+  else
+    text
+  end
+end
+
+fn run(chars: List[String], at: Int, char: String, count: Int) Piece do
+  before, behind = (char_at(chars, at - 1), char_at(chars, at + count))
+  left = not is_space(behind) and (not is_mark(behind) or is_space(before) or is_mark(before))
+  right = not is_space(before) and (not is_mark(before) or is_space(behind) or is_mark(behind))
+  opens, closes = if char == "_" do
+    (left and (not right or is_mark(before)), right and (not left or is_mark(behind)))
+  elsif char == "~" and count > 2 do
+    (false, false)
+  else
+    (left, right)
+  end
+  Piece(part: Plain(text: ""), char:, count:, whole: count, opens:, closes:)
+end
+
+# ---- links
+
+fn opened(b: Brackets, done: List[Piece], at: Int, is_image: Bool) Brackets do
+  b with (open: lists.append(b.open, Bracket(piece: lists.length(done), at:, is_image:, number: b.count + 1)), count: b.count + 1)
+end
+
+fn bracket_end(k: Known, at: Int, done: List[Piece], b: Brackets) List[Piece] do
+  depth = lists.length(b.open) - 1
+  match lists.last(b.open) do
+    None -> scan(k, at + 1, lists.append(done, plain("]")), b)
+    Some(bracket) -> do
+      is_used = not bracket.is_image and depth < b.used
+      b = b with (open: lists.take(b.open, depth), used: math.min(b.used, depth))
+      match if is_used do None else target(k, bracket, at, b.count == bracket.number) end do
+        None -> scan(k, at + 1, lists.append(done, plain("]")), b)
+        Some((target, behind)) -> do
+          content = emphasized(done, bracket.piece + 1)
+          part = if bracket.is_image do Image(content:, url: target.url, title: target.title) else Link(content:, url: target.url, title: target.title) end
+          b = if bracket.is_image do b else b with (used: depth) end
+          scan(k, behind, lists.append(lists.take(done, bracket.piece), Piece(part:)), b)
+        end
+      end
+    end
+  end
+end
+
+# Where a link goes whose text ends at `at`, and what is behind it.
+fn target(k: Known, bracket: Bracket, at: Int, is_simple: Bool) Option[(Target, Int)] do
+  found = if char_at(k.chars, at + 1) == "(" do here(k.chars, at + 2) else None end
+  if found != None do return found end
+  if maps.is_empty(k.refs) do return None end
+  behind = label(k.chars, at + 1)
+  name, to = match behind do
+    Some(behind) when behind > at + 3 -> (lists.slice(k.chars, at + 2, behind - 1), behind)
+    # A label has no brackets inside, and is not that long.
+    _ -> do
+      if not is_simple or at - bracket.at > 999 do return None end
+      (lists.slice(k.chars, bracket.at, at), if behind == Some(at + 3) do at + 3 else at + 1 end)
+    end
+  end
+  Some((maps.get(k.refs, folded(lists.join(name, "")))?, to))
+end
+
+# The part in `(url "title")`.
+fn here(chars: List[String], at: Int) Option[(Target, Int)] do
+  at = past_space(chars, at)
+  url, behind = destination(chars, at)?
+  title_at = past_space(chars, behind)
+  title, end_at = if title_at > behind and char_at(chars, title_at) != ")" do quoted_title(chars, title_at)? else ("", behind) end
+  end_at = past_space(chars, end_at)
+  if char_at(chars, end_at) == ")" do Some((Target(url:, title:), end_at + 1)) else None end
+end
+
+fn is_address(chars: List[String], at: Int) Bool do
+  before = char_at(chars, at - 1)
+  start = lists.join(lists.slice(chars, at, at + 9), "")
+  (is_space(before) or lists.contains(["(", "*", "_", "~", "\"", "'"], before)) and regex.contains(start, "^https?://[^ \\s<>/?#]")
+end
+
+fn address_end(chars: List[String], at: Int) Int, do: trimmed_end(chars, at, address_from(chars, at))
+fn address_from(chars: List[String], at: Int) Int do
+  char = char_at(chars, at)
+  if is_space(char) or char == "<" or char == "`" do at else address_from(chars, at + 1) end
+end
+
+# A dot or a bracket at the end belongs to the sentence.
+fn trimmed_end(chars: List[String], from: Int, to: Int) Int do
+  char = char_at(chars, to - 1)
+  is_extra = lists.contains(["?", "!", ".", ",", ":", ";", "*", "_", "~", "'", "\""], char) or
+    char == ")" and count_of(chars, from, to, ")") > count_of(chars, from, to, "(")
+  if is_extra and to > from do trimmed_end(chars, from, to - 1) else to end
+end
+
+fn count_of(chars: List[String], from: Int, to: Int, char: String) Int, do: lists.count(lists.slice(chars, from, to), c -> c == char)
+
+# ---- <https://example.com> and HTML
+
+fn angle(k: Known, at: Int) Option[(Inline, Int)] do
+  last = maps.get(k.ends, ">")?
+  if last < at do return None end
+  address = no_space_end(k.chars, at + 1)
+  if char_at(k.chars, address) == ">" do
+    text = lists.join(lists.slice(k.chars, at + 1, address), "")
+    if regex.contains(text, r"^[A-Za-z][A-Za-z0-9.+-]{1,31}:") do return Some((Link(content: [Plain(text:)], url: encoded(text), title: ""), address + 1)) end
+    if regex.contains(text, r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$") do return Some((Link(content: [Plain(text:)], url: encoded("mailto:" + text), title: ""), address + 1)) end
+  end
+  behind = odd_end(k, at)
+  behind = if behind == None do tag_end(k.chars, at)? else behind? end
+  Some((Tag(html: lists.join(lists.slice(k.chars, at, behind), "")), behind))
+end
+
+fn no_space_end(chars: List[String], at: Int) Int do
+  char = char_at(chars, at)
+  if char <= " " or char == "<" or char == ">" do at else no_space_end(chars, at + 1) end
+end
+
+# The end of a comment and its relatives.
+fn odd_end(k: Known, at: Int) Option[Int] do
+  start = lists.join(lists.slice(k.chars, at, at + 9), "")
+  if strings.starts_with(start, "<!-->") do
+    Some(at + 5)
+  elsif strings.starts_with(start, "<!--->") do
+    Some(at + 6)
+  elsif strings.starts_with(start, "<!--") do
+    until(k, at + 4, "-->")
+  elsif strings.starts_with(start, "<?") do
+    until(k, at + 2, "?>")
+  elsif start == "<![CDATA[" do
+    until(k, at + 9, "]]>")
+  elsif regex.contains(start, "^<![A-Za-z]") do
+    until(k, at + 2, ">")
+  else
+    None
+  end
+end
+
+fn until(k: Known, at: Int, what: String) Option[Int] do
+  if maps.get(k.ends, what)? < at do return None end
+  until_from(k.chars, at, what, strings.length(what))
+end
+
+fn until_from(chars: List[String], at: Int, what: String, length: Int) Option[Int] do
+  char = char_at(chars, at)
+  if char == "" do
+    None
+  elsif strings.starts_with(what, char) and lists.join(lists.slice(chars, at, at + length), "") == what do
+    Some(at + length)
+  else
+    until_from(chars, at + 1, what, length)
+  end
+end
+
+# The end of a tag with its attributes.
+fn tag_end(chars: List[String], at: Int) Option[Int] do
+  is_closing = char_at(chars, at + 1) == "/"
+  start = if is_closing do at + 2 else at + 1 end
+  if not is_letter(char_at(chars, start)) do return None end
+  behind = name_end(chars, start)
+  if is_closing do
+    behind = past_space(chars, behind)
+    if char_at(chars, behind) == ">" do Some(behind + 1) else None end
+  else
+    attributes_end(chars, behind)
+  end
+end
+
+fn is_letter(char: String) Bool, do: is_plain(char) and not is_digit(char)
+
+fn name_end(chars: List[String], at: Int) Int do
+  char = char_at(chars, at)
+  if is_plain(char) or char == "-" do name_end(chars, at + 1) else at end
+end
+
+fn attributes_end(chars: List[String], at: Int) Option[Int] do
+  begins = past_space(chars, at)
+  char = char_at(chars, begins)
+  if char == ">" do
+    Some(begins + 1)
+  elsif char == "/" and char_at(chars, begins + 1) == ">" do
+    Some(begins + 2)
+  elsif begins > at and (is_letter(char) or char == "_" or char == ":") do
+    behind = attribute_end(chars, begins)
+    equals = past_space(chars, behind)
+    if char_at(chars, equals) == "=" do attributes_end(chars, value_end(chars, past_space(chars, equals + 1))?) else attributes_end(chars, behind) end
+  else
+    None
+  end
+end
+
+fn attribute_end(chars: List[String], at: Int) Int do
+  char = char_at(chars, at)
+  if is_plain(char) or lists.contains(["_", ".", ":", "-"], char) do attribute_end(chars, at + 1) else at end
+end
+
+fn value_end(chars: List[String], at: Int) Option[Int] do
+  char = char_at(chars, at)
+  if char == "\"" or char == "'" do
+    title_end_plain(chars, at + 1, char)
+  else
+    behind = bare_value_end(chars, at)
+    if behind == at do None else Some(behind) end
+  end
+end
+
+fn title_end_plain(chars: List[String], at: Int, quote: String) Option[Int] do
+  char = char_at(chars, at)
+  if char == "" do None elsif char == quote do Some(at + 1) else title_end_plain(chars, at + 1, quote) end
+end
+
+fn bare_value_end(chars: List[String], at: Int) Int do
+  char = char_at(chars, at)
+  if char <= " " or lists.contains(["\"", "'", "=", "<", ">", "`"], char) do at else bare_value_end(chars, at + 1) end
+end
+
+# ---- emphasis
+
+# Pairs the runs from `from` on, and returns the parts.
+fn emphasized(pieces: List[Piece], from: Int) List[Inline], do: pair(pieces, from, [], {})
+
+# `lowest` says for each kind of run below which piece there is no match.
+fn pair(pieces: List[Piece], at: Int, done: List[Piece], lowest: Map[String, Int]) List[Inline] do
+  match lists.get(pieces, at) do
+    None -> parts_of(done, 0)
+    Some(piece) -> do
+      if not piece.closes do return pair(pieces, at + 1, lists.append(done, piece), lowest) end
+      done, lowest = close_run(piece, done, lowest)
+      pair(pieces, at + 1, done, lowest)
+    end
+  end
+end
+
+fn close_run(piece: Piece, done: List[Piece], lowest: Map[String, Int]) (List[Piece], Map[String, Int]) do
+  if piece.count == 0 do return (done, lowest) end
+  kind = "#{piece.char}#{piece.opens}#{if piece.char == "~" do piece.count else piece.whole % 3 end}"
+  match opener(piece, done, lists.length(done) - 1, options.unwrap_or(maps.get(lowest, kind), 0)) do
+    None -> (lists.append(done, piece), maps.put(lowest, kind, lists.length(done)))
+    Some(at) -> do
+      other = done[at]
+      count = if piece.char == "~" do piece.count elsif piece.count >= 2 and other.count >= 2 do 2 else 1 end
+      content = parts_of(done, at + 1)
+      part = if piece.char == "~" do Deleted(content:) elsif count == 2 do Strong(content:) else Emphasis(content:) end
+      done = lists.take(done, at)
+      done = if other.count > count do lists.append(done, other with (count: other.count - count)) else done end
+      done = lists.append(done, Piece(part:))
+      top = lists.length(done)
+      close_run(piece with (count: piece.count - count), done, maps.map_values(lowest, n -> math.min(n, top)))
+    end
+  end
+end
+
+fn opener(piece: Piece, done: List[Piece], at: Int, lowest: Int) Option[Int] do
+  if at < lowest do return None end
+  other = done[at]
+  is_match = other.char == piece.char and other.opens and other.count > 0 and if piece.char == "~" do
+    other.count == piece.count
+  else
+    not ((other.closes or piece.opens) and (other.whole + piece.whole) % 3 == 0 and not (other.whole % 3 == 0 and piece.whole % 3 == 0))
+  end
+  if is_match do Some(at) else opener(piece, done, at - 1, lowest) end
+end
+
+# Runs without a match are text. Texts beside each other become one.
+fn parts_of(done: List[Piece], from: Int) List[Inline] do
+  all, texts = lists.reduce(lists.drop(done, from), ([], []), (found, piece) -> do
+    all, texts = found
+    match piece.part do
+      Plain(text) -> (all, lists.append(texts, if piece.char == "" do text else strings.repeat(piece.char, piece.count) end))
+      part -> (lists.append(with_text(all, texts), part), [])
+    end
+  end)
+  with_text(all, texts)
+end
+
+fn with_text(all: List[Inline], texts: List[String]) List[Inline] do
+  text = lists.join(texts, "")
+  if text == "" do all else lists.append(all, Plain(text:)) end
+end
+
+# ---- HTML
+
+## Makes HTML of the parts of a text.
+pub fn render(blocks: List[Block]) Html, do: render(blocks, Options())
+
+pub fn render(blocks: List[Block], how: Options) Html, do: html.Html(lists.join(lists.reduce(blocks, [], (out, b) -> write_block(out, b, how)), ""))
+
+fn escape(text: String) String, do: text |> strings.replace("&", "&amp;") |> strings.replace("<", "&lt;") |> strings.replace(">", "&gt;") |> strings.replace("\"", "&quot;")
+
+fn add(out: List[String], text: String) List[String], do: lists.append(out, text)
+
+# A line break, if there is none yet.
+fn new_line(out: List[String]) List[String] do
+  match lists.last(out) do
+    Some(last) when not strings.ends_with(last, "\n") -> lists.append(out, "\n")
+    _ -> out
+  end
+end
+
+fn write_blocks(out: List[String], blocks: List[Block], how: Options) List[String], do: lists.reduce(blocks, out, (out, b) -> write_block(out, b, how))
+
+fn write_block(out: List[String], block: Block, how: Options) List[String] do
+  out = new_line(out)
+  match block do
+    Paragraph(content) -> out |> add("<p>") |> write_all(content, how) |> add("</p>\n")
+    Heading(level, content) -> out |> add("<h#{level}>") |> write_all(content, how) |> add("</h#{level}>\n")
+    Quote(blocks) -> out |> add("<blockquote>\n") |> write_blocks(blocks, how) |> new_line |> add("</blockquote>\n")
+    Listing(from, is_tight, items) -> do
+      start, end_tag = match from do
+        None -> ("<ul>\n", "</ul>\n")
+        Some(1) -> ("<ol>\n", "</ol>\n")
+        Some(n) -> ("<ol start=\"#{n}\">\n", "</ol>\n")
+      end
+      lists.reduce(items, add(out, start), (out, item) -> write_item(out, item, is_tight, how)) |> add(end_tag)
+    end
+    Code(text, "") -> out |> add("<pre><code>") |> add(escape(text)) |> add("</code></pre>\n")
+    Code(text, language) -> out |> add("<pre><code class=\"language-#{escape(language)}\">") |> add(escape(text)) |> add("</code></pre>\n")
+    Table(columns, head, rows) -> do
+      out = out |> add("<table>\n<thead>\n") |> write_row("th", columns, head, how) |> add("</thead>\n")
+      out = if rows == [] do out else lists.reduce(rows, add(out, "<tbody>\n"), (out, row) -> write_row(out, "td", columns, row, how)) |> add("</tbody>\n") end
+      add(out, "</table>\n")
+    end
+    Rule -> add(out, "<hr />\n")
+    Markup(html) -> if how.trusted do out |> add(html) |> add("\n") else out |> add("<p>") |> add(escape(html)) |> add("</p>\n") end
+  end
+end
+
+fn write_item(out: List[String], item: Item, is_tight: Bool, how: Options) List[String] do
+  out = add(out, "<li>")
+  box = match item.is_done do
+    None -> ""
+    Some(true) -> "<input type=\"checkbox\" disabled checked /> "
+    Some(false) -> "<input type=\"checkbox\" disabled /> "
+  end
+  lists.reduce(lists.enumerate(item.blocks), out, (out, pair) -> do
+    at, block = pair
+    box = if at == 0 do box else "" end
+    match block do
+      Paragraph(content) when is_tight -> (if at == 0 do out else new_line(out) end) |> add(box) |> write_all(content, how)
+      Paragraph(content) -> new_line(out) |> add("<p>" + box) |> write_all(content, how) |> add("</p>\n")
+      other -> write_block(out, other, how)
+    end
+  end) |> add("</li>\n")
+end
+
+fn write_row(out: List[String], tag: String, columns: List[Align], cells: List[List[Inline]], how: Options) List[String] do
+  lists.reduce(lists.zip(columns, cells), add(out, "<tr>\n"), (out, pair) -> do
+    align, content = pair
+    where = match align do
+      Start -> ""
+      Left -> " align=\"left\""
+      Center -> " align=\"center\""
+      Right -> " align=\"right\""
+    end
+    out |> add("<#{tag}#{where}>") |> write_all(content, how) |> add("</#{tag}>\n")
+  end) |> add("</tr>\n")
+end
+
+fn write_all(out: List[String], content: List[Inline], how: Options) List[String], do: lists.reduce(content, out, (out, part) -> write_part(out, part, how))
+
+fn write_part(out: List[String], part: Inline, how: Options) List[String] do
+  match part do
+    Plain(text) -> add(out, escape(text))
+    Emphasis(content) -> out |> add("<em>") |> write_all(content, how) |> add("</em>")
+    Strong(content) -> out |> add("<strong>") |> write_all(content, how) |> add("</strong>")
+    Deleted(content) -> out |> add("<del>") |> write_all(content, how) |> add("</del>")
+    Snippet(code) -> out |> add("<code>") |> add(escape(code)) |> add("</code>")
+    Break(is_hard) -> add(out, if is_hard do "<br />\n" else "\n" end)
+    Tag(html) -> add(out, if how.trusted do html else escape(html) end)
+    Link(content, url, title) -> do
+      url = encoded(url)
+      # The text stays, and only the link is gone.
+      if not how.trusted and not is_safe(url) do return write_all(out, content, how) end
+      rel = if how.rel == "" do "" else " rel=\"#{escape(how.rel)}\"" end
+      out |> add("<a href=\"#{escape(url)}\"#{titled(title)}#{rel}>") |> write_all(content, how) |> add("</a>")
+    end
+    Image(content, url, title) -> do
+      url = encoded(url)
+      url = if how.trusted or is_safe(url) do url else "" end
+      add(out, "<img src=\"#{escape(url)}\" alt=\"#{escape(alt(content))}\"#{titled(title)} />")
+    end
+  end
+end
+
+fn titled(title: String) String, do: if title == "" do "" else " title=\"#{escape(title)}\"" end
+
+fn alt(content: List[Inline]) String do
+  lists.map(content, part -> match part do
+    Break(_) -> "\n"
+    Emphasis(content) -> alt(content)
+    Strong(content) -> alt(content)
+    Deleted(content) -> alt(content)
+    Link(content, _, _) -> alt(content)
+    Image(content, _, _) -> alt(content)
+    other -> text_of([other])
+  end) |> lists.join("")
+end
+
+SAFE = ["http", "https", "mailto", "tel"]
+
+# An address in this site, or with a scheme that cannot execute anything. This looks at what `encoded` returns, so there are
+# no characters in it that a browser would leave out.
+fn is_safe(url: String) Bool do
+  start = lists.first(regex.split(url, "[/?#]")) |> options.unwrap_or("")
+  match strings.split_once(start, ":") do
+    None -> true
+    Some((scheme, _)) -> lists.contains(SAFE, strings.lower(scheme))
+  end
+end
+
+IN_URLS = maps.from(lists.map(strings.chars(";/?:@&=+$,-_.!~*'()#"), c -> (c, true)))
+
+# Percent-encodes what cannot stand in a URL. What is encoded already stays.
+fn encoded(url: String) String, do: encoded_from(strings.chars(url), 0, [])
+
+fn encoded_from(chars: List[String], at: Int, done: List[String]) String do
+  char = char_at(chars, at)
+  if char == "" do return lists.join(done, "") end
+  is_fine = is_plain(char) or maps.has_key(IN_URLS, char) or char == "%" and is_hex(char_at(chars, at + 1)) and is_hex(char_at(chars, at + 2))
+  encoded_from(chars, at + 1, lists.append(done, if is_fine do char else urls.encode(char) end))
+end
+
+fn is_hex(char: String) Bool, do: is_digit(char) or char >= "a" and char <= "f" or char >= "A" and char <= "F"

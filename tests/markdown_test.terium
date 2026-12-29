@@ -1,0 +1,118 @@
+import assert
+import html
+import lists
+import markdown
+import options
+import strings
+import time
+
+fn page(text: String) String, do: markdown.to_html(text).value
+
+test "HTML in the text is shown and not executed" do
+  assert.equal(page("<script>alert(1)</script>"), "<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>\n")
+  assert.equal(page("a <b onclick=\"x()\">b</b>"), "<p>a &lt;b onclick=&quot;x()&quot;&gt;b&lt;/b&gt;</p>\n")
+  assert.equal(page("```\"><script>\nx\n```"), "<pre><code class=\"language-&quot;&gt;&lt;script&gt;\">x\n</code></pre>\n")
+  assert.equal(page("[a](/b \"\\\"><script>\")"), "<p><a href=\"/b\" title=\"&quot;&gt;&lt;script&gt;\">a</a></p>\n")
+  assert.equal(page("![\"><script>](/b)"), "<p><img src=\"/b\" alt=\"&quot;&gt;\" /></p>\n")
+end
+
+test "links that could execute something are only text" do
+  bad = [
+    "javascript:alert(1)", "JaVaScRiPt:alert(1)", "&#106;avascript:alert(1)", "javascript&colon;alert(1)", "javascript\\:alert(1)",
+    "data:text/html,x", "vbscript:x", "file:///etc/passwd", "<javascript:alert(1)>", "< javascript:alert(1)>", "java&Tab;script:alert(1)",
+    "java&NewLine;script:alert(1)", "&#1;javascript:alert(1)", "\u{a0}javascript:alert(1)", "blob:x", "view-source:x",
+  ]
+  for url in bad do
+    assert.is_true(not strings.contains(page("[a](#{url})"), "<a") or strings.contains(page("[a](#{url})"), "href=\"%"))
+    assert.is_true(strings.contains(page("![a](#{url})"), "src=\"\"") or strings.contains(page("![a](#{url})"), "src=\"%"))
+    assert.is_true(not strings.contains(page("[a]\n\n[a]: #{url}"), "href=\"j"))
+  end
+  assert.equal(page("<javascript:alert(1)>"), "<p>javascript:alert(1)</p>\n")
+  good = ["https://example.com/a?b=c:d", "/a:b", "a/b:c", "#a:b", "?a:b", "mailto:a@example.com", "tel:+62", "HTTP://example.com"]
+  for url in good do
+    assert.equal(page("[a](#{url})"), "<p><a href=\"#{url}\">a</a></p>\n")
+  end
+end
+
+test "trusted texts are passed through" do
+  trusted = text -> markdown.to_html(text, markdown.Options(trusted: true)).value
+  assert.equal(trusted("a <b>b</b>"), "<p>a <b>b</b></p>\n")
+  assert.equal(trusted("[a](app:b)"), "<p><a href=\"app:b\">a</a></p>\n")
+end
+
+test "a template takes the result as it is" do
+  assert.equal(html"<i>#{markdown.to_html("*a*")}</i>".value, "<i><p><em>a</em></p>\n</i>")
+end
+
+test "tables" do
+  text = "| Tea | Price |\n|:--|--:|\n| *Green* | 3 |\n| a \\| b |\n\nend"
+  expected = "<table>\n<thead>\n<tr>\n<th align=\"left\">Tea</th>\n<th align=\"right\">Price</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"left\"><em>Green</em></td>\n<td align=\"right\">3</td>\n</tr>\n<tr>\n<td align=\"left\">a | b</td>\n<td align=\"right\"></td>\n</tr>\n</tbody>\n</table>\n<p>end</p>\n"
+  assert.equal(page(text), expected)
+  # The number of columns has to be the same, and there can be text before the head.
+  assert.equal(page("a | b\n-"), "<h2>a | b</h2>\n")
+  assert.is_true(not strings.contains(page("a | b\n| - |"), "<table>"))
+  assert.is_true(strings.starts_with(page("text\na | b\n- | -"), "<p>text</p>\n<table>"))
+  # Another block ends a table.
+  assert.is_true(strings.ends_with(page("a | b\n- | -\n1 | 2\n> q"), "</table>\n<blockquote>\n<p>q</p>\n</blockquote>\n"))
+  assert.is_true(strings.contains(page("> a | b\n> - | -\n> 1 | 2"), "<blockquote>\n<table>"))
+end
+
+test "tasks" do
+  assert.equal(page("- [x] a\n- [ ] b\n- [y] c\n- [ ]"), "<ul>\n<li><input type=\"checkbox\" disabled checked /> a</li>\n<li><input type=\"checkbox\" disabled /> b</li>\n<li>[y] c</li>\n<li>[ ]</li>\n</ul>\n")
+end
+
+test "strikethrough" do
+  assert.equal(page("~~a~~ ~b~ ~~~c~~~ ~~d~ ~~e *f*~~"), "<p><del>a</del> <del>b</del> ~~~c~~~ ~~d~ <del>e <em>f</em></del></p>\n")
+end
+
+test "plain addresses are links if wanted" do
+  text = "See https://example.com/a_b_c?x=1&y=(2). (http://example.com/) xhttps://no.example **https://example.org**"
+  assert.is_true(not strings.contains(page(text), "<a"))
+  assert.equal(
+    markdown.to_html(text, markdown.Options(links: true, rel: "nofollow ugc")).value,
+    "<p>See <a href=\"https://example.com/a_b_c?x=1&amp;y=(2)\" rel=\"nofollow ugc\">https://example.com/a_b_c?x=1&amp;y=(2)</a>. (<a href=\"http://example.com/\" rel=\"nofollow ugc\">http://example.com/</a>) xhttps://no.example <strong><a href=\"https://example.org\" rel=\"nofollow ugc\">https://example.org</a></strong></p>\n",
+  )
+end
+
+test "other line endings and odd characters" do
+  assert.equal(page("a\r\nb\rc\n"), "<p>a\nb\nc</p>\n")
+  assert.equal(page("\u{feff}# a\u{0}"), "<h1>a\u{fffd}</h1>\n")
+  assert.equal(page(""), "")
+  assert.equal(page("\n \n"), "")
+  assert.equal(page("**日本**語 *👋*"), "<p><strong>日本</strong>語 <em>👋</em></p>\n")
+end
+
+test "the parts of a text" do
+  blocks = markdown.parse("# A *b*\n\n3. c\n4. d")
+  assert.equal(blocks[0], markdown.Heading(level: 1, content: [markdown.Plain(text: "A "), markdown.Emphasis(content: [markdown.Plain(text: "b")])]))
+  titles = lists.filter_map(blocks, b -> match b do
+    markdown.Heading(_, content) -> Some(markdown.text_of(content))
+    _ -> None
+  end)
+  assert.equal(titles, ["A b"])
+  assert.equal(markdown.render(blocks).value, "<h1>A <em>b</em></h1>\n<ol start=\"3\">\n<li>c</li>\n<li>d</li>\n</ol>\n")
+end
+
+test "only the text" do
+  assert.equal(markdown.to_text("# Tea\n\nIt is **hot**, [see](/a)\nhere.\n\n- a\n- `b`\n\n---\n<hr>"), "Tea\nIt is hot, see here.\na\nb")
+end
+
+test "a short text does not become a huge page, and nothing is slow" do
+  start = time.ticks()
+  count = 20_000
+  texts = [
+    strings.repeat("a|", count) + "\n" + strings.repeat("-|", count) + "\n" + strings.repeat("|\n", count),
+    "[a]: /" + strings.repeat("b", count) + "\n\n" + strings.repeat("[a] ", count),
+    strings.repeat("*a **a ", count),
+    strings.repeat("[", count) + strings.repeat("](a)", count),
+    strings.repeat(">", count),
+    strings.repeat("- ", count) + "a",
+    lists.join(lists.map(1..200, i -> "e" + strings.repeat("`", i)), ""),
+    strings.repeat("<!-- <? <![CDATA[ ", count),
+  ]
+  for text in texts do
+    assert.is_true(strings.length(page(text)) < 5_000_000)
+  end
+  # It is less than a second, and this only fails if it grows with the square of the length.
+  assert.is_true(time.ticks() - start < 20_000)
+end

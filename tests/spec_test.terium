@@ -1,0 +1,30 @@
+# The 652 examples of the CommonMark specification. `./test.sh` downloads them.
+
+import assert
+import files
+import io
+import json
+import lists
+import markdown
+import results
+import strings
+
+struct Example do
+  markdown: String
+  html: String
+  example: Int
+  section: String
+end
+
+test "the examples of the specification" do
+  match files.read(".spec/spec.json") do
+    Err(_) -> io.print("left out, as .spec/spec.json is missing: use ./test.sh")
+    Ok(text) -> do
+      examples: List[Example] = results.unwrap(json.read(text))
+      wrong = lists.filter(examples, e -> markdown.to_html(e.markdown, markdown.Options(trusted: true)).value != e.html)
+      lists.for_each(wrong, e -> io.print("#{e.example} #{e.section}\n--- text\n#{e.markdown}\n--- expected\n#{e.html}\n--- got\n#{markdown.to_html(e.markdown, markdown.Options(trusted: true)).value}\n======"))
+      assert.equal(lists.map(wrong, e -> e.example), [])
+      assert.equal(lists.length(examples), 652)
+    end
+  end
+end
