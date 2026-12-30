@@ -1,4 +1,4 @@
-# tetramorium-markdown
+# tm-markdown
 
 Markdown to HTML for [Tetramorium](https://github.com/bllyanos/tetramorium-lang), also for texts that strangers write, like comments.
 
@@ -7,7 +7,7 @@ Markdown to HTML for [Tetramorium](https://github.com/bllyanos/tetramorium-lang)
 ## Installation
 
 ```sh
-terium add github.com/bllyanos/tetramorium-markdown
+terium add github.com/bllyanos/tm-markdown
 ```
 
 ## Usage
