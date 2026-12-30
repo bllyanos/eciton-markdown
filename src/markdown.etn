@@ -1,6 +1,6 @@
 # Markdown to HTML, also for texts that strangers write, like comments.
 #
-# ```terium
+# ```eciton
 # #| import markdown
 # markdown.to_html("# Tea\n\nIt is **hot**.").value  # => "<h1>Tea</h1>\n<p>It is <strong>hot</strong>.</p>\n"
 # ```

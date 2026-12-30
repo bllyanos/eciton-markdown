@@ -1,7 +1,0 @@
-[package]
-name = "markdown"
-version = "0.1.0"
-terium = "0.7"
-description = "Markdown to safe HTML for Tetramorium: CommonMark, with tables, task lists and strikethrough"
-license = "MIT OR Apache-2.0"
-repository = "github.com/bllyanos/tm-markdown"

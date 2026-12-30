@@ -1,18 +1,18 @@
-# tm-markdown
+# eciton-markdown
 
-Markdown to HTML for [Tetramorium](https://github.com/bllyanos/tetramorium-lang), also for texts that strangers write, like comments.
+Markdown to HTML for [Eciton](https://github.com/bllyanos/eciton-lang), also for texts that strangers write, like comments.
 
-**Status: experimental**, like Tetramorium itself. The API can change with every version. It needs Tetramorium 0.7.
+**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.7.
 
 ## Installation
 
 ```sh
-terium add github.com/bllyanos/tm-markdown
+eciton add github.com/bllyanos/eciton-markdown
 ```
 
 ## Usage
 
-```terium
+```eciton
 import io
 import markdown
 
@@ -23,7 +23,7 @@ end
 
 The result has the type `Html`, so a template takes it as it is:
 
-```terium
+```eciton
 import markdown
 
 fn show(comment: String) Html do
