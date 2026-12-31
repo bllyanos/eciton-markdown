@@ -1,7 +1,7 @@
 [package]
 name = "markdown"
-version = "0.3.0"
-eciton = "0.9"
+version = "0.4.0"
+eciton = "0.10"
 description = "Markdown to safe HTML for Eciton: CommonMark, with tables, task lists and strikethrough"
 license = "MIT OR Apache-2.0"
 repository = "github.com/bllyanos/eciton-markdown"
