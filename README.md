@@ -2,7 +2,7 @@
 
 Markdown to HTML for [Eciton](https://github.com/bllyanos/eciton-lang), also for texts that strangers write, like comments.
 
-**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.12.
+**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.13.
 
 ## Installation
 
